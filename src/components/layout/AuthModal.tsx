@@ -1,25 +1,62 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   CheckCircle2,
   Eye,
   EyeOff,
+  FileUp,
   KeyRound,
   Link2,
   Play,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
-  AlertCircle,
 } from "lucide-react";
 import { createCosmoClient, DEFAULT_COSMO_API_BASE_URL } from "@/lib/cosmoClient";
 import { useGravitiStore, type AuthModalTab } from "@/lib/store";
 import type { ArtistSlug } from "@/types/cosmo";
 
 const ARTIST_OPTIONS: ArtistSlug[] = ["tripleS", "ARTMS", "idntt", "Custom"];
+
+interface CapturedStreamPayload {
+  url?: string;
+  hlsUrl?: string;
+  streamUrl?: string;
+  playbackUrl?: string;
+  title?: string;
+  artist?: string;
+  memberName?: string;
+  roomId?: string;
+  chatWsUrl?: string;
+}
+
+interface CapturedSessionPayload {
+  bearerToken?: string;
+  token?: string;
+  accessToken?: string;
+  apiBaseUrl?: string;
+  baseUrl?: string;
+  hlsUrl?: string;
+  streamUrl?: string;
+  chatWsUrl?: string;
+  roomId?: string;
+  title?: string;
+  artist?: string;
+  latestStream?: CapturedStreamPayload | null;
+  liveRooms?: CapturedStreamPayload[];
+  profile?: {
+    nickname?: string;
+  } | null;
+}
+
+function isJsonObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
 
 export function AuthModal() {
   const router = useRouter();
@@ -50,6 +87,11 @@ export function AuthModal() {
     kind: "success" | "error";
     message: string;
   } | null>(null);
+
+  // Quick Import Captured Session state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importRaw, setImportRaw] = useState("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Custom Stream tab local state
   const [streamUrl, setStreamUrl] = useState("");
@@ -131,6 +173,181 @@ export function AuthModal() {
     }
   };
 
+  const applyCapturedSession = (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      setVerifyState({
+        kind: "error",
+        message: "Paste a captured_session.json snippet or Bearer token first.",
+      });
+      return;
+    }
+
+    // Case 1: Raw Bearer token or Authorization header line
+    if (!trimmed.startsWith("{")) {
+      const cleanedToken = trimmed
+        .replace(/^authorization\s*:\s*/i, "")
+        .replace(/^bearer\s+/i, "")
+        .trim();
+
+      if (!cleanedToken || cleanedToken.includes(" ")) {
+        setVerifyState({
+          kind: "error",
+          message:
+            "Input does not look like valid JSON or a Bearer token string.",
+        });
+        return;
+      }
+
+      setTokenInput(cleanedToken);
+      setBearerToken(cleanedToken);
+      setImportOpen(false);
+      setImportRaw("");
+      setVerifyState({
+        kind: "success",
+        message: "Imported Bearer token into Graviti store.",
+      });
+      return;
+    }
+
+    // Case 2: JSON payload from tools/captured_session.json
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      setVerifyState({
+        kind: "error",
+        message: "Invalid JSON format. Check your pasted captured_session.json.",
+      });
+      return;
+    }
+
+    if (!isJsonObject(parsed)) {
+      setVerifyState({
+        kind: "error",
+        message: "Expected a JSON object from captured_session.json.",
+      });
+      return;
+    }
+
+    const session = parsed as CapturedSessionPayload;
+    const importedPieces: string[] = [];
+
+    const nextToken = (
+      session.bearerToken ??
+      session.token ??
+      session.accessToken ??
+      ""
+    )
+      .replace(/^bearer\s+/i, "")
+      .trim();
+
+    if (nextToken) {
+      setTokenInput(nextToken);
+      setBearerToken(nextToken);
+      importedPieces.push("Bearer token");
+    }
+
+    const nextBaseUrl = (session.apiBaseUrl ?? session.baseUrl ?? "").trim();
+    if (nextBaseUrl) {
+      setBaseUrlInput(nextBaseUrl);
+      setApiBaseUrl(nextBaseUrl);
+      importedPieces.push("API base URL");
+    }
+
+    const firstRoom = Array.isArray(session.liveRooms)
+      ? session.liveRooms[0]
+      : undefined;
+    const streamCandidate: CapturedStreamPayload | undefined =
+      session.latestStream ??
+      firstRoom ??
+      (session.hlsUrl || session.streamUrl
+        ? {
+            hlsUrl: session.hlsUrl,
+            streamUrl: session.streamUrl,
+            chatWsUrl: session.chatWsUrl,
+            roomId: session.roomId,
+            title: session.title,
+            artist: session.artist,
+          }
+        : undefined);
+
+    const nextStreamUrl = (
+      streamCandidate?.url ??
+      streamCandidate?.hlsUrl ??
+      streamCandidate?.streamUrl ??
+      streamCandidate?.playbackUrl ??
+      ""
+    ).trim();
+
+    if (nextStreamUrl) {
+      const nextTitle =
+        streamCandidate?.title ||
+        (streamCandidate?.memberName
+          ? `${streamCandidate.memberName} Live`
+          : "Captured COSMO Stream");
+
+      setStreamUrl(nextStreamUrl);
+      setStreamTitle(nextTitle);
+      if (streamCandidate?.artist) {
+        setStreamArtist(streamCandidate.artist);
+      }
+
+      addPreset({
+        name: nextTitle,
+        url: nextStreamUrl,
+        artist: streamCandidate?.artist,
+        roomId: streamCandidate?.roomId,
+        chatWsUrl: streamCandidate?.chatWsUrl,
+        useProxy: settings.useProxy,
+      });
+
+      setActiveStream({
+        id: `captured-${Date.now().toString(36)}`,
+        url: nextStreamUrl,
+        title: nextTitle,
+        artist: streamCandidate?.artist,
+        roomId: streamCandidate?.roomId,
+        chatWsUrl: streamCandidate?.chatWsUrl,
+        useProxy: settings.useProxy,
+      });
+
+      importedPieces.push(`stream "${nextTitle}"`);
+    }
+
+    if (importedPieces.length === 0) {
+      setVerifyState({
+        kind: "error",
+        message:
+          "No bearerToken, apiBaseUrl, or stream URL found in the JSON payload.",
+      });
+      return;
+    }
+
+    setImportRaw("");
+    setImportOpen(false);
+    setVerifyState({
+      kind: "success",
+      message: `Imported ${importedPieces.join(", ")}.`,
+    });
+
+    if (nextStreamUrl) {
+      closeAuthModal();
+      router.push("/live");
+    }
+  };
+
+  const handleImportFile = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setImportRaw(text);
+    applyCapturedSession(text);
+    event.target.value = "";
+  };
+
   const handleLaunchCustomStream = (event: React.FormEvent) => {
     event.preventDefault();
     const trimmedUrl = streamUrl.trim();
@@ -187,7 +404,7 @@ export function AuthModal() {
         if (e.target === e.currentTarget) closeAuthModal();
       }}
     >
-      <div className="graviti-card graviti-violet-glow w-full max-w-lg overflow-hidden rounded-2xl shadow-2xl">
+      <div className="graviti-card graviti-violet-glow max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl shadow-2xl">
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -241,6 +458,66 @@ export function AuthModal() {
         <div className="p-5">
           {activeTab === "token" && (
             <div className="space-y-4">
+              {/* Quick Import Captured Session */}
+              <div className="rounded-xl border border-violet-500/25 bg-violet-500/[0.06] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+                    <span className="text-xs font-semibold text-violet-200">
+                      Quick Import Captured Session
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={handleImportFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#09090b] px-2 py-1 text-[11px] font-medium text-zinc-300 hover:text-white"
+                    >
+                      <FileUp className="h-3 w-3" />
+                      <span>Load JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportOpen((prev) => !prev)}
+                      className="rounded-lg border border-violet-500/35 bg-violet-500/15 px-2.5 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-500/25"
+                    >
+                      {importOpen ? "Hide Paste" : "Paste Snippet"}
+                    </button>
+                  </div>
+                </div>
+
+                {importOpen && (
+                  <div className="mt-2.5 space-y-2">
+                    <textarea
+                      rows={4}
+                      value={importRaw}
+                      onChange={(e) => setImportRaw(e.target.value)}
+                      placeholder='Paste tools/captured_session.json or "Bearer eyJ..."'
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#09090b] p-2.5 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-violet-500 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">
+                        Auto-fills token, API base URL &amp; active `.m3u8` stream
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => applyCapturedSession(importRaw)}
+                        className="rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-500"
+                      >
+                        Import Session
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label
                   htmlFor="cosmo-bearer-input"
@@ -291,8 +568,10 @@ export function AuthModal() {
 
               <p className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
                 Tokens are stored exclusively in your browser&apos;s{" "}
-                <code className="text-zinc-300">localStorage</code> and only
-                injected into COSMO API calls or the local HLS proxy when enabled.
+                <code className="text-zinc-300">localStorage</code> and
+                forwarded server-side through{" "}
+                <code className="text-zinc-300">/api/cosmo/...</code> and{" "}
+                <code className="text-zinc-300">/api/proxy</code>.
               </p>
 
               {verifyState && (

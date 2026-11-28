@@ -7,6 +7,7 @@ import type {
   GridEdition,
   LiveChatMessage,
   LiveRoom,
+  LiveRoomStatus,
   Objekt,
   ObjektFilter,
   StreamPreset,
@@ -47,20 +48,110 @@ export class CosmoApiError extends Error {
   }
 }
 
+export interface CosmoClientConfig extends Partial<CosmoAuthConfig> {
+  useRelay?: boolean;
+}
+
 interface RawApiErrorPayload {
   message?: string;
   error?: string;
   code?: string;
 }
 
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readString(record: UnknownRecord, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function readNumber(record: UnknownRecord, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function normalizeProfile(raw: unknown): CosmoProfile {
+  const root = isRecord(raw) ? raw : {};
+  const inner =
+    (isRecord(root.profile) && root.profile) ||
+    (isRecord(root.user) && root.user) ||
+    (isRecord(root.data) && root.data) ||
+    root;
+
+  return {
+    id: readString(inner, "id", "userId") ?? "unknown",
+    nickname: readString(inner, "nickname", "username", "name") ?? "COSMO User",
+    email: readString(inner, "email"),
+    address: readString(inner, "address", "walletAddress"),
+    profileImageUrl: readString(inner, "profileImageUrl", "avatarUrl", "imageUrl"),
+    comoBalance: readNumber(inner, "comoBalance", "como"),
+    artistSlug: readString(inner, "artistSlug", "artist"),
+  };
+}
+
+function normalizeLiveRoom(raw: unknown): LiveRoom {
+  const root = isRecord(raw) ? raw : {};
+  const inner =
+    (isRecord(root.room) && root.room) ||
+    (isRecord(root.data) && root.data) ||
+    root;
+
+  const rawStatus = readString(inner, "status");
+  const status: LiveRoomStatus =
+    rawStatus === "ended" || rawStatus === "scheduled" ? rawStatus : "live";
+
+  const memberName =
+    readString(inner, "memberName", "member", "hostName") ?? "COSMO Artist";
+  const artist = readString(inner, "artist", "artistName", "artistSlug") ?? "tripleS";
+
+  return {
+    id: readString(inner, "id", "roomId", "liveId") ?? "",
+    title: readString(inner, "title", "name", "roomTitle") ?? `${memberName} Live`,
+    artist,
+    memberName,
+    thumbnailUrl: readString(inner, "thumbnailUrl", "thumbnail", "imageUrl"),
+    hlsUrl:
+      readString(inner, "hlsUrl", "streamUrl", "playbackUrl", "m3u8Url", "url") ??
+      "",
+    chatWsUrl: readString(
+      inner,
+      "chatWsUrl",
+      "wsUrl",
+      "websocketUrl",
+      "socketUrl",
+      "chatUrl"
+    ),
+    viewerCount: readNumber(inner, "viewerCount", "viewers", "watchingCount") ?? 0,
+    status,
+    startedAt:
+      readString(inner, "startedAt", "createdAt") ?? new Date().toISOString(),
+  };
+}
+
 export class CosmoClient {
   private readonly baseUrl: string;
   private readonly bearerToken: string;
+  private readonly useRelay: boolean;
 
-  constructor(config: Partial<CosmoAuthConfig> = {}) {
+  constructor(config: CosmoClientConfig = {}) {
     const rawBase = config.apiBaseUrl?.trim() || DEFAULT_COSMO_API_BASE_URL;
     this.baseUrl = rawBase.replace(/\/+$/, "");
     this.bearerToken = config.bearerToken?.trim() ?? "";
+    this.useRelay = config.useRelay ?? typeof window !== "undefined";
   }
 
   public hasToken(): boolean {
@@ -69,6 +160,14 @@ export class CosmoClient {
 
   public getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  private buildTargetUrl(path: string): string {
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    if (this.useRelay) {
+      return `/api/cosmo${normalizedPath}`;
+    }
+    return `${this.baseUrl}${normalizedPath}`;
   }
 
   private async request<T>(
@@ -89,14 +188,23 @@ export class CosmoClient {
     if (!requestHeaders.has("Accept")) {
       requestHeaders.set("Accept", "application/json");
     }
-    if (this.bearerToken) {
-      const normalized = this.bearerToken.startsWith("Bearer ")
+
+    const normalizedToken = this.bearerToken
+      ? this.bearerToken.startsWith("Bearer ")
         ? this.bearerToken
-        : `Bearer ${this.bearerToken}`;
-      requestHeaders.set("Authorization", normalized);
+        : `Bearer ${this.bearerToken}`
+      : "";
+
+    if (this.useRelay) {
+      requestHeaders.set("x-cosmo-base-url", this.baseUrl);
+      if (normalizedToken) {
+        requestHeaders.set("x-cosmo-token", normalizedToken);
+      }
+    } else if (normalizedToken) {
+      requestHeaders.set("Authorization", normalizedToken);
     }
 
-    const targetUrl = `${this.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+    const targetUrl = this.buildTargetUrl(path);
 
     let response: Response;
     try {
@@ -141,7 +249,8 @@ export class CosmoClient {
 
   public readonly auth = {
     getProfile: async (signal?: AbortSignal): Promise<CosmoProfile> => {
-      return this.request<CosmoProfile>("/user/v1/me", { signal });
+      const raw = await this.request<unknown>("/user/v1/me", { signal });
+      return normalizeProfile(raw);
     },
 
     verifyToken: async (
@@ -151,10 +260,8 @@ export class CosmoClient {
         return { valid: false, error: "No Bearer Token provided." };
       }
       try {
-        const profile = await this.request<CosmoProfile>("/user/v1/me", {
-          signal,
-        });
-        return { valid: true, profile };
+        const raw = await this.request<unknown>("/user/v1/me", { signal });
+        return { valid: true, profile: normalizeProfile(raw) };
       } catch (err) {
         const message =
           err instanceof CosmoApiError
@@ -175,11 +282,23 @@ export class CosmoClient {
       signal?: AbortSignal
     ): Promise<LiveRoom[]> => {
       const qs = artist ? `?artist=${encodeURIComponent(artist)}` : "";
-      const data = await this.request<{ rooms?: LiveRoom[] } | LiveRoom[]>(
-        `/live/v1/rooms${qs}`,
-        { signal }
-      );
-      return Array.isArray(data) ? data : (data.rooms ?? []);
+      const data = await this.request<unknown>(`/live/v1/rooms${qs}`, {
+        signal,
+      });
+
+      if (Array.isArray(data)) {
+        return data.map(normalizeLiveRoom);
+      }
+      if (isRecord(data)) {
+        const list =
+          (Array.isArray(data.rooms) && data.rooms) ||
+          (Array.isArray(data.liveRooms) && data.liveRooms) ||
+          (Array.isArray(data.items) && data.items) ||
+          (Array.isArray(data.data) && data.data) ||
+          [];
+        return list.map(normalizeLiveRoom);
+      }
+      return [];
     },
 
     getRoom: async (roomId: string, signal?: AbortSignal): Promise<LiveRoom> => {
@@ -187,10 +306,15 @@ export class CosmoClient {
       if (!cleanId) {
         throw new CosmoApiError("Room ID cannot be empty.", 400, "INVALID_ROOM");
       }
-      return this.request<LiveRoom>(
+      const raw = await this.request<unknown>(
         `/live/v1/rooms/${encodeURIComponent(cleanId)}`,
         { signal }
       );
+      const normalized = normalizeLiveRoom(raw);
+      return {
+        ...normalized,
+        id: normalized.id || cleanId,
+      };
     },
 
     getChatMessages: async (
@@ -319,7 +443,7 @@ export class CosmoClient {
 }
 
 export function createCosmoClient(
-  config: Partial<CosmoAuthConfig> = {}
+  config: CosmoClientConfig = {}
 ): CosmoClient {
   return new CosmoClient(config);
 }
