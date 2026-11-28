@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { isTauriRuntime, saveRecordingToDisk } from "@/lib/tauriDesktop";
 import type { RecordedClip } from "@/types/cosmo";
 
 interface CapturableVideoElement extends HTMLVideoElement {
@@ -48,6 +49,7 @@ export function useStreamRecorder(
   const [durationSec, setDurationSec] = useState(0);
   const [recordedBytes, setRecordedBytes] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [lastSavedPath, setLastSavedPath] = useState<string | null>(null);
   const [clips, setClips] = useState<RecordedClip[]>([]);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -175,9 +177,10 @@ export function useStreamRecorder(
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       const filename = `${sanitizeFilename(streamTitle)}-${stamp}.${ext}`;
       const blobUrl = URL.createObjectURL(blob);
+      const clipId = `clip-${Date.now().toString(36)}`;
 
       const clip: RecordedClip = {
-        id: `clip-${Date.now().toString(36)}`,
+        id: clipId,
         filename,
         blobUrl,
         durationSec: elapsed,
@@ -188,7 +191,24 @@ export function useStreamRecorder(
       };
 
       setClips((prev) => [clip, ...prev]);
-      triggerDownload(blobUrl, filename);
+
+      if (isTauriRuntime()) {
+        void saveRecordingToDisk(blob, filename).then((res) => {
+          if (res.savedToDisk && res.path) {
+            setLastSavedPath(res.path);
+            setClips((prev) =>
+              prev.map((item) =>
+                item.id === clipId ? { ...item, savedPath: res.path } : item
+              )
+            );
+          } else {
+            if (res.error) setError(res.error);
+            triggerDownload(blobUrl, filename);
+          }
+        });
+      } else {
+        triggerDownload(blobUrl, filename);
+      }
     };
 
     try {
@@ -224,12 +244,30 @@ export function useStreamRecorder(
 
     try {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/png");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-      triggerDownload(
-        dataUrl,
-        `${sanitizeFilename(streamTitle)}-${stamp}.png`
-      );
+      const filename = `${sanitizeFilename(streamTitle)}-${stamp}.png`;
+
+      if (isTauriRuntime()) {
+        canvas.toBlob((blob) => {
+          if (!blob) {
+            setError("Unable to encode PNG snapshot.");
+            return;
+          }
+          void saveRecordingToDisk(blob, filename).then((res) => {
+            if (res.savedToDisk && res.path) {
+              setLastSavedPath(res.path);
+            } else {
+              if (res.error) setError(res.error);
+              const url = URL.createObjectURL(blob);
+              triggerDownload(url, filename);
+              URL.revokeObjectURL(url);
+            }
+          });
+        }, "image/png");
+      } else {
+        const dataUrl = canvas.toDataURL("image/png");
+        triggerDownload(dataUrl, filename);
+      }
     } catch (err) {
       setError(
         err instanceof Error
@@ -268,6 +306,7 @@ export function useStreamRecorder(
     durationSec,
     recordedBytes,
     error,
+    lastSavedPath,
     clips,
     startRecording,
     stopRecording,

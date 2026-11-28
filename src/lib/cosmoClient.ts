@@ -3,7 +3,10 @@ import type {
   ArtistSlug,
   CosmoAuthConfig,
   CosmoProfile,
+  GravityCandidate,
   GravityPoll,
+  GravityType,
+  GravityVoteReceipt,
   GridEdition,
   LiveChatMessage,
   LiveRoom,
@@ -186,6 +189,108 @@ function normalizeLiveRoom(raw: unknown): LiveRoom {
     startedAt:
       readString(inner, "startedAt", "createdAt") ?? new Date().toISOString(),
   };
+}
+
+function normalizeGravityCandidate(raw: unknown): GravityCandidate {
+  const inner = isRecord(raw) ? raw : {};
+  return {
+    id: readString(inner, "id", "candidateId") ?? "",
+    title: readString(inner, "title", "name", "label") ?? "Candidate",
+    description: readString(inner, "description", "subtitle"),
+    imageUrl: readString(inner, "imageUrl", "image", "thumbnailUrl"),
+    accentColor: readString(inner, "accentColor"),
+    voteCount: readNumber(inner, "voteCount", "votes", "comoUsed", "vote") ?? 0,
+    sharePercent: readNumber(inner, "sharePercent", "percentage", "share"),
+  };
+}
+
+function normalizeGravityPoll(raw: unknown): GravityPoll {
+  const root = isRecord(raw) ? raw : {};
+  const inner =
+    (isRecord(root.poll) && root.poll) ||
+    (isRecord(root.gravity) && root.gravity) ||
+    (isRecord(root.data) && root.data) ||
+    root;
+
+  const rawType = readString(inner, "type", "gravityType");
+  const type: GravityType =
+    rawType?.toLowerCase() === "grand" ? "Grand" : "Event";
+
+  const rawStatus = readString(inner, "status");
+  const status: GravityPoll["status"] =
+    rawStatus === "ended" || rawStatus === "upcoming" ? rawStatus : "live";
+
+  const rawCandidates = Array.isArray(inner.candidates)
+    ? inner.candidates
+    : Array.isArray(inner.choices)
+      ? inner.choices
+      : [];
+
+  const candidates = rawCandidates.map(normalizeGravityCandidate);
+  const summedVotes = candidates.reduce((acc, c) => acc + c.voteCount, 0);
+  const totalComoUsed =
+    readNumber(inner, "totalComoUsed", "totalVotes", "totalComo") ??
+    summedVotes;
+
+  const withShares = candidates.map((c) => ({
+    ...c,
+    sharePercent:
+      c.sharePercent ??
+      (totalComoUsed > 0
+        ? Number(((c.voteCount / totalComoUsed) * 100).toFixed(1))
+        : 0),
+  }));
+
+  return {
+    id: readString(inner, "id", "pollId", "gravityId") ?? "",
+    title: readString(inner, "title", "name") ?? "Gravity Poll",
+    description: readString(inner, "description", "summary"),
+    artist: readString(inner, "artist", "artistName", "artistSlug") ?? "tripleS",
+    type,
+    status,
+    startsAt: readString(inner, "startsAt", "startDate") ?? new Date().toISOString(),
+    endsAt: readString(inner, "endsAt", "endDate") ?? new Date().toISOString(),
+    totalComoUsed,
+    votesRevealed: readBoolean(inner, "votesRevealed", "isRevealed") ?? true,
+    winnerCandidateId: readString(inner, "winnerCandidateId", "winnerId"),
+    candidates: withShares,
+  };
+}
+
+function normalizeComoBalance(raw: unknown): Record<string, number> {
+  const result: Record<string, number> = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!isRecord(item)) continue;
+      const artist = readString(item, "artist", "artistSlug", "name");
+      const amount = readNumber(item, "amount", "balance", "como");
+      if (artist && amount !== undefined) {
+        result[artist] = amount;
+      }
+    }
+    return result;
+  }
+
+  if (isRecord(raw)) {
+    const nested =
+      (isRecord(raw.balanceByArtist) && raw.balanceByArtist) ||
+      (isRecord(raw.balances) && raw.balances) ||
+      (Array.isArray(raw.balances) ? raw.balances : null) ||
+      (Array.isArray(raw.data) ? raw.data : null);
+
+    if (Array.isArray(nested)) {
+      return normalizeComoBalance(nested);
+    }
+
+    const source = isRecord(nested) ? nested : raw;
+    for (const [key, val] of Object.entries(source)) {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        result[key] = val;
+      }
+    }
+  }
+
+  return result;
 }
 
 export class CosmoClient {
@@ -534,7 +639,7 @@ export class CosmoClient {
   };
 
   /* ------------------------------------------------------------------------ */
-  /* Phase 3: Gravity Voting Adapter (Typed Stub Ready for Plug-in)           */
+  /* Phase 3: Gravity Voting Adapter                                          */
   /* ------------------------------------------------------------------------ */
 
   public readonly gravity = {
@@ -543,27 +648,64 @@ export class CosmoClient {
       signal?: AbortSignal
     ): Promise<GravityPoll[]> => {
       const qs = artist ? `?artist=${encodeURIComponent(artist)}` : "";
-      const data = await this.request<{ polls?: GravityPoll[] } | GravityPoll[]>(
-        `/gravity/v1/polls${qs}`,
-        { signal }
-      );
-      return Array.isArray(data) ? data : (data.polls ?? []);
+      const data = await this.request<unknown>(`/gravity/v1/polls${qs}`, {
+        signal,
+      });
+      if (Array.isArray(data)) {
+        return data.map(normalizeGravityPoll);
+      }
+      if (isRecord(data)) {
+        const list =
+          (Array.isArray(data.polls) && data.polls) ||
+          (Array.isArray(data.items) && data.items) ||
+          (Array.isArray(data.data) && data.data) ||
+          [];
+        return list.map(normalizeGravityPoll);
+      }
+      return [];
     },
 
     getPoll: async (pollId: string, signal?: AbortSignal): Promise<GravityPoll> => {
-      return this.request<GravityPoll>(
+      const raw = await this.request<unknown>(
         `/gravity/v1/polls/${encodeURIComponent(pollId)}`,
         { signal }
       );
+      return normalizeGravityPoll(raw);
     },
 
     getComoBalance: async (
       signal?: AbortSignal
     ): Promise<{ balanceByArtist: Record<string, number> }> => {
-      return this.request<{ balanceByArtist: Record<string, number> }>(
-        "/como/v1/balance",
-        { signal }
+      const raw = await this.request<unknown>("/como/v1/balance", { signal });
+      return { balanceByArtist: normalizeComoBalance(raw) };
+    },
+
+    castVote: async (
+      pollId: string,
+      candidateId: string,
+      comoAmount: number,
+      signal?: AbortSignal
+    ): Promise<GravityVoteReceipt> => {
+      const raw = await this.request<unknown>(
+        `/gravity/v1/polls/${encodeURIComponent(pollId)}/vote`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ candidateId, amount: comoAmount }),
+          signal,
+        }
       );
+
+      const rec = isRecord(raw) ? raw : {};
+      return {
+        txHash:
+          readString(rec, "txHash", "transactionHash", "hash") ??
+          `0x${Date.now().toString(16)}`,
+        pollId: readString(rec, "pollId") ?? pollId,
+        candidateId: readString(rec, "candidateId") ?? candidateId,
+        comoSpent: readNumber(rec, "comoSpent", "amount") ?? comoAmount,
+        votedAt: readString(rec, "votedAt", "createdAt") ?? new Date().toISOString(),
+      };
     },
   };
 

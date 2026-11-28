@@ -30,3 +30,7 @@ next-env.d.ts
 tools/captured_session.json
 tools/__pycache__/
 
+# Tauri build output
+src-tauri/target/
+
+

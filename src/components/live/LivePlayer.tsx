@@ -13,6 +13,8 @@ import {
   Monitor,
   Pause,
   PictureInPicture2,
+  Pin,
+  PinOff,
   Play,
   Radio,
   RefreshCw,
@@ -27,6 +29,7 @@ import {
 import { useStreamRecorder } from "@/hooks/useStreamRecorder";
 import { DEMO_STREAMS } from "@/lib/cosmoClient";
 import { useGravitiStore } from "@/lib/store";
+import { isTauriRuntime, toggleMiniPlayerWindow } from "@/lib/tauriDesktop";
 import type { LiveQualityLevel } from "@/types/cosmo";
 
 interface StreamStats {
@@ -66,6 +69,8 @@ export function LivePlayer() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isTauri, setIsTauri] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [qualityLevels, setQualityLevels] = useState<LiveQualityLevel[]>([]);
   const [selectedLevel, setSelectedLevel] = useState<number>(-1);
@@ -84,6 +89,7 @@ export function LivePlayer() {
     durationSec,
     recordedBytes,
     error: recorderError,
+    lastSavedPath,
     clips,
     startRecording,
     stopRecording,
@@ -91,6 +97,10 @@ export function LivePlayer() {
     downloadClip,
     clearClips,
   } = useStreamRecorder(videoRef, activeStream?.title ?? "graviti-live");
+
+  useEffect(() => {
+    setIsTauri(isTauriRuntime());
+  }, []);
 
   const resolvedPlaybackUrl = useMemo(() => {
     if (!activeStream) return "";
@@ -334,6 +344,18 @@ export function LivePlayer() {
     }
   };
 
+  const toggleMiniPlayer = async () => {
+    const next = !alwaysOnTop;
+    const applied = await toggleMiniPlayerWindow(next);
+    if (applied) {
+      setAlwaysOnTop(next);
+      if (next) {
+        setLayoutMode("portrait");
+        if (settings.chatOpen) toggleChat();
+      }
+    }
+  };
+
   const launchFirstDemo = () => {
     const first = DEMO_STREAMS[0];
     if (!first) return;
@@ -464,6 +486,30 @@ export function LivePlayer() {
               <MessageSquare className="h-3 w-3" />
               <span className="hidden sm:inline">Chat</span>
             </button>
+
+            {isTauri && (
+              <button
+                type="button"
+                onClick={() => void toggleMiniPlayer()}
+                title={
+                  alwaysOnTop
+                    ? "Exit Always-on-Top Mini Player"
+                    : "Pin Always-on-Top 9:16 Mini Player"
+                }
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                  alwaysOnTop
+                    ? "border-violet-500/45 bg-violet-600 text-white"
+                    : "border-white/[0.08] bg-[#09090b] text-zinc-300 hover:border-violet-500/40 hover:text-violet-200"
+                }`}
+              >
+                {alwaysOnTop ? (
+                  <PinOff className="h-3 w-3" />
+                ) : (
+                  <Pin className="h-3 w-3 text-violet-400" />
+                )}
+                <span>{alwaysOnTop ? "Pinned" : "Mini Pin"}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -765,6 +811,12 @@ export function LivePlayer() {
           </div>
         </div>
 
+        {lastSavedPath && (
+          <div className="border-t border-emerald-500/25 bg-emerald-500/10 px-4 py-2 font-mono text-[11px] text-emerald-300">
+            Saved directly to disk: {lastSavedPath}
+          </div>
+        )}
+
         {recorderError && (
           <div className="border-t border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-300">
             Recorder: {recorderError}
@@ -799,9 +851,10 @@ export function LivePlayer() {
                   <p className="truncate font-mono text-xs text-zinc-200">
                     {clip.filename}
                   </p>
-                  <p className="text-[11px] text-zinc-500">
+                  <p className="truncate text-[11px] text-zinc-500">
                     {formatDuration(clip.durationSec)} •{" "}
                     {formatBytes(clip.sizeBytes)}
+                    {clip.savedPath ? ` • Saved to ${clip.savedPath}` : ""}
                   </p>
                 </div>
                 <button

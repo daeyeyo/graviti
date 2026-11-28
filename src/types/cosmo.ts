@@ -88,6 +88,7 @@ export interface RecordedClip {
   id: string;
   filename: string;
   blobUrl: string;
+  savedPath?: string;
   durationSec: number;
   sizeBytes: number;
   mimeType: string;
@@ -176,6 +177,7 @@ export interface GravityCandidate {
   title: string;
   description?: string;
   imageUrl?: string;
+  accentColor?: string;
   voteCount: number;
   sharePercent?: number;
 }
@@ -183,12 +185,15 @@ export interface GravityCandidate {
 export interface GravityPoll {
   id: string;
   title: string;
+  description?: string;
   artist: ArtistSlug;
   type: GravityType;
   status: "upcoming" | "live" | "ended";
   startsAt: string;
   endsAt: string;
   totalComoUsed: number;
+  votesRevealed?: boolean;
+  winnerCandidateId?: string;
   candidates: GravityCandidate[];
 }
 
