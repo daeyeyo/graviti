@@ -131,11 +131,16 @@ export type ObjektSeason =
   | "Ever01"
   | (string & {});
 
+export type ObjektSortOrder = "newest" | "oldest" | "serial_asc";
+
+export type ObjektLookupMode = "account" | "lookup";
+
 export interface Objekt {
   tokenId: string;
   collectionId: string;
   artist: ArtistSlug;
   member: string;
+  memberNo?: string;
   season: ObjektSeason;
   class: ObjektClass;
   collectionNo: string;
@@ -155,6 +160,8 @@ export interface ObjektFilter {
   season?: ObjektSeason;
   class?: ObjektClass;
   transferableOnly?: boolean;
+  sort?: ObjektSortOrder;
+  search?: string;
   cursor?: string;
 }
 

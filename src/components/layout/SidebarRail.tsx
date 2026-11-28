@@ -23,7 +23,7 @@ interface NavItem {
 
 const PRIMARY_NAV: NavItem[] = [
   { href: "/live", label: "Live", icon: Radio },
-  { href: "/objekts", label: "Objekts", icon: Layers, badge: "P2" },
+  { href: "/objekts", label: "Objekts", icon: Layers },
   { href: "/gravity", label: "Gravity", icon: Sparkles, badge: "P3" },
 ];
 

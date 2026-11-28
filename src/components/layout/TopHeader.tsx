@@ -11,7 +11,7 @@ const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
   },
   "/objekts": {
     title: "Objekts Binder",
-    subtitle: "Phase 2 Module",
+    subtitle: "Digital Photocard Collection Explorer",
   },
   "/gravity": {
     title: "Gravity Voting",

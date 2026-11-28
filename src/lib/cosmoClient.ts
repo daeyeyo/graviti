@@ -84,6 +84,52 @@ function readNumber(record: UnknownRecord, ...keys: string[]): number | undefine
   return undefined;
 }
 
+function readBoolean(record: UnknownRecord, ...keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "boolean") {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function normalizeObjekt(raw: unknown): Objekt {
+  const root = isRecord(raw) ? raw : {};
+  const inner = (isRecord(root.objekt) && root.objekt) || root;
+
+  const tokenId =
+    readString(inner, "tokenId", "id") ??
+    String(readNumber(inner, "tokenId", "id") ?? "0");
+  const serialNo =
+    readNumber(inner, "serialNo", "objektNo", "tokenNo") ?? 0;
+
+  return {
+    tokenId,
+    collectionId:
+      readString(inner, "collectionId", "slug") ?? `col-${tokenId}`,
+    artist:
+      readString(inner, "artist", "artists", "artistName") ?? "tripleS",
+    member: readString(inner, "member", "memberName") ?? "Unknown",
+    memberNo: readString(inner, "memberNo", "memberCode"),
+    season: readString(inner, "season", "seasonName") ?? "Atom01",
+    class: readString(inner, "class", "className") ?? "First",
+    collectionNo: readString(inner, "collectionNo", "collection") ?? "101Z",
+    serialNo,
+    frontImageUrl:
+      readString(inner, "frontImageUrl", "frontImage", "thumbnailImage") ?? "",
+    backImageUrl: readString(inner, "backImageUrl", "backImage"),
+    accentColor: readString(inner, "accentColor"),
+    backgroundColor: readString(inner, "backgroundColor"),
+    textColor: readString(inner, "textColor"),
+    transferable:
+      readBoolean(inner, "transferable", "isTransferable") ?? true,
+    mintedAt:
+      readString(inner, "mintedAt", "receivedAt", "createdAt") ??
+      new Date().toISOString(),
+  };
+}
+
 function normalizeProfile(raw: unknown): CosmoProfile {
   const root = isRecord(raw) ? raw : {};
   const inner =
@@ -349,34 +395,141 @@ export class CosmoClient {
   };
 
   /* ------------------------------------------------------------------------ */
-  /* Phase 2: Objekts Binder Adapter (Typed Stub Ready for Plug-in)           */
+  /* Phase 2: Objekts Binder Adapter                                          */
   /* ------------------------------------------------------------------------ */
 
   public readonly objekts = {
     listOwned: async (
       filter: ObjektFilter = {},
       signal?: AbortSignal
-    ): Promise<{ objekts: Objekt[]; nextCursor?: string }> => {
+    ): Promise<{ objekts: Objekt[]; nextCursor?: string; address?: string }> => {
       const params = new URLSearchParams();
       if (filter.artist) params.set("artist", filter.artist);
       if (filter.member) params.set("member", filter.member);
       if (filter.season) params.set("season", filter.season);
       if (filter.class) params.set("class", filter.class);
       if (filter.transferableOnly) params.set("transferable", "true");
+      if (filter.sort) params.set("sort", filter.sort);
       if (filter.cursor) params.set("cursor", filter.cursor);
       const qs = params.toString() ? `?${params.toString()}` : "";
 
-      return this.request<{ objekts: Objekt[]; nextCursor?: string }>(
-        `/objekt/v1/ownedBy${qs}`,
+      let addressPath = "";
+      try {
+        const profile = await this.auth.getProfile(signal);
+        if (profile.address) {
+          addressPath = `/${encodeURIComponent(profile.address)}`;
+        }
+      } catch {
+        // Fallback to /objekt/v1/ownedBy without explicit address segment
+      }
+
+      const raw = await this.request<unknown>(
+        `/objekt/v1/ownedBy${addressPath}${qs}`,
         { signal }
       );
+
+      if (Array.isArray(raw)) {
+        return { objekts: raw.map(normalizeObjekt) };
+      }
+      if (isRecord(raw)) {
+        const list =
+          (Array.isArray(raw.objekts) && raw.objekts) ||
+          (Array.isArray(raw.items) && raw.items) ||
+          (Array.isArray(raw.data) && raw.data) ||
+          [];
+        return {
+          objekts: list.map(normalizeObjekt),
+          nextCursor: readString(raw, "nextCursor", "nextStartAfter"),
+          address: addressPath ? addressPath.slice(1) : undefined,
+        };
+      }
+      return { objekts: [] };
+    },
+
+    lookupByAddressOrId: async (
+      addressOrId: string,
+      filter: ObjektFilter = {},
+      signal?: AbortSignal
+    ): Promise<{
+      objekts: Objekt[];
+      resolvedAddress: string;
+      nickname?: string;
+      nextCursor?: string;
+    }> => {
+      const clean = addressOrId.trim();
+      if (!clean) {
+        throw new CosmoApiError(
+          "Enter a COSMO nickname or 0x wallet address.",
+          400,
+          "INVALID_LOOKUP"
+        );
+      }
+
+      const isWalletAddress = /^0x[a-fA-F0-9]{40}$/.test(clean);
+      let resolvedAddress = clean;
+      let nickname: string | undefined;
+
+      if (!isWalletAddress) {
+        const userRaw = await this.request<unknown>(
+          `/user/v1/by-nickname/${encodeURIComponent(clean)}`,
+          { requireAuth: false, signal }
+        );
+        const profile = normalizeProfile(userRaw);
+        if (!profile.address) {
+          throw new CosmoApiError(
+            `No wallet address found for COSMO ID "${clean}".`,
+            404,
+            "ADDRESS_NOT_FOUND"
+          );
+        }
+        resolvedAddress = profile.address;
+        nickname = profile.nickname || clean;
+      }
+
+      const params = new URLSearchParams();
+      if (filter.artist) params.set("artist", filter.artist);
+      if (filter.member) params.set("member", filter.member);
+      if (filter.season) params.set("season", filter.season);
+      if (filter.class) params.set("class", filter.class);
+      if (filter.transferableOnly) params.set("transferable", "true");
+      if (filter.sort) params.set("sort", filter.sort);
+      if (filter.cursor) params.set("cursor", filter.cursor);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+
+      const raw = await this.request<unknown>(
+        `/objekt/v1/ownedBy/${encodeURIComponent(resolvedAddress)}${qs}`,
+        { requireAuth: false, signal }
+      );
+
+      if (Array.isArray(raw)) {
+        return {
+          objekts: raw.map(normalizeObjekt),
+          resolvedAddress,
+          nickname,
+        };
+      }
+      if (isRecord(raw)) {
+        const list =
+          (Array.isArray(raw.objekts) && raw.objekts) ||
+          (Array.isArray(raw.items) && raw.items) ||
+          (Array.isArray(raw.data) && raw.data) ||
+          [];
+        return {
+          objekts: list.map(normalizeObjekt),
+          resolvedAddress,
+          nickname,
+          nextCursor: readString(raw, "nextCursor", "nextStartAfter"),
+        };
+      }
+      return { objekts: [], resolvedAddress, nickname };
     },
 
     getById: async (tokenId: string, signal?: AbortSignal): Promise<Objekt> => {
-      return this.request<Objekt>(
+      const raw = await this.request<unknown>(
         `/objekt/v1/token/${encodeURIComponent(tokenId)}`,
         { signal }
       );
+      return normalizeObjekt(raw);
     },
   };
 
