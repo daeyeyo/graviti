@@ -1,0 +1,325 @@
+import type {
+  ActivityEvent,
+  ArtistSlug,
+  CosmoAuthConfig,
+  CosmoProfile,
+  GravityPoll,
+  GridEdition,
+  LiveChatMessage,
+  LiveRoom,
+  Objekt,
+  ObjektFilter,
+  StreamPreset,
+} from "@/types/cosmo";
+
+export const DEFAULT_COSMO_API_BASE_URL = "https://api.cosmo.fans";
+
+export const DEMO_STREAMS: StreamPreset[] = [
+  {
+    id: "demo-mux-bunny",
+    name: "Demo: Mux Adaptive HLS (1080p Multi-Bitrate)",
+    url: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+    artist: "tripleS",
+    useProxy: true,
+    isDemo: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  },
+  {
+    id: "demo-apple-fmp4",
+    name: "Demo: Apple fMP4 Multi-Track HLS",
+    url: "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
+    artist: "ARTMS",
+    useProxy: true,
+    isDemo: true,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  },
+];
+
+export class CosmoApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+
+  constructor(message: string, status: number, code = "COSMO_API_ERROR") {
+    super(message);
+    this.name = "CosmoApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+interface RawApiErrorPayload {
+  message?: string;
+  error?: string;
+  code?: string;
+}
+
+export class CosmoClient {
+  private readonly baseUrl: string;
+  private readonly bearerToken: string;
+
+  constructor(config: Partial<CosmoAuthConfig> = {}) {
+    const rawBase = config.apiBaseUrl?.trim() || DEFAULT_COSMO_API_BASE_URL;
+    this.baseUrl = rawBase.replace(/\/+$/, "");
+    this.bearerToken = config.bearerToken?.trim() ?? "";
+  }
+
+  public hasToken(): boolean {
+    return this.bearerToken.length > 0;
+  }
+
+  public getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit & { requireAuth?: boolean } = {}
+  ): Promise<T> {
+    const { requireAuth = true, headers, ...rest } = init;
+
+    if (requireAuth && !this.bearerToken) {
+      throw new CosmoApiError(
+        "COSMO Bearer Token is required. Connect your token in the header settings.",
+        401,
+        "MISSING_TOKEN"
+      );
+    }
+
+    const requestHeaders = new Headers(headers);
+    if (!requestHeaders.has("Accept")) {
+      requestHeaders.set("Accept", "application/json");
+    }
+    if (this.bearerToken) {
+      const normalized = this.bearerToken.startsWith("Bearer ")
+        ? this.bearerToken
+        : `Bearer ${this.bearerToken}`;
+      requestHeaders.set("Authorization", normalized);
+    }
+
+    const targetUrl = `${this.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+
+    let response: Response;
+    try {
+      response = await fetch(targetUrl, {
+        ...rest,
+        headers: requestHeaders,
+      });
+    } catch (err) {
+      throw new CosmoApiError(
+        err instanceof Error
+          ? `Network error contacting COSMO API: ${err.message}`
+          : "Network error contacting COSMO API",
+        0,
+        "NETWORK_ERROR"
+      );
+    }
+
+    if (!response.ok) {
+      let message = `COSMO API request failed (${response.status})`;
+      let code = "HTTP_ERROR";
+      try {
+        const body = (await response.json()) as RawApiErrorPayload;
+        if (body.message) message = body.message;
+        else if (body.error) message = body.error;
+        if (body.code) code = body.code;
+      } catch {
+        // Response body was not JSON; retain HTTP status message.
+      }
+      throw new CosmoApiError(message, response.status, code);
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    return (await response.json()) as T;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Auth Module                                                              */
+  /* ------------------------------------------------------------------------ */
+
+  public readonly auth = {
+    getProfile: async (signal?: AbortSignal): Promise<CosmoProfile> => {
+      return this.request<CosmoProfile>("/user/v1/me", { signal });
+    },
+
+    verifyToken: async (
+      signal?: AbortSignal
+    ): Promise<{ valid: boolean; profile?: CosmoProfile; error?: string }> => {
+      if (!this.bearerToken) {
+        return { valid: false, error: "No Bearer Token provided." };
+      }
+      try {
+        const profile = await this.request<CosmoProfile>("/user/v1/me", {
+          signal,
+        });
+        return { valid: true, profile };
+      } catch (err) {
+        const message =
+          err instanceof CosmoApiError
+            ? err.message
+            : "Unable to verify COSMO token.";
+        return { valid: false, error: message };
+      }
+    },
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Phase 1: Live Theater Module                                             */
+  /* ------------------------------------------------------------------------ */
+
+  public readonly live = {
+    listActiveRooms: async (
+      artist?: ArtistSlug,
+      signal?: AbortSignal
+    ): Promise<LiveRoom[]> => {
+      const qs = artist ? `?artist=${encodeURIComponent(artist)}` : "";
+      const data = await this.request<{ rooms?: LiveRoom[] } | LiveRoom[]>(
+        `/live/v1/rooms${qs}`,
+        { signal }
+      );
+      return Array.isArray(data) ? data : (data.rooms ?? []);
+    },
+
+    getRoom: async (roomId: string, signal?: AbortSignal): Promise<LiveRoom> => {
+      const cleanId = roomId.trim();
+      if (!cleanId) {
+        throw new CosmoApiError("Room ID cannot be empty.", 400, "INVALID_ROOM");
+      }
+      return this.request<LiveRoom>(
+        `/live/v1/rooms/${encodeURIComponent(cleanId)}`,
+        { signal }
+      );
+    },
+
+    getChatMessages: async (
+      roomId: string,
+      cursor?: string,
+      signal?: AbortSignal
+    ): Promise<{ messages: LiveChatMessage[]; nextCursor?: string }> => {
+      const params = new URLSearchParams();
+      if (cursor) params.set("cursor", cursor);
+      const query = params.toString() ? `?${params.toString()}` : "";
+      return this.request<{ messages: LiveChatMessage[]; nextCursor?: string }>(
+        `/live/v1/rooms/${encodeURIComponent(roomId)}/messages${query}`,
+        { signal }
+      );
+    },
+
+    sendChatMessage: async (
+      roomId: string,
+      content: string,
+      signal?: AbortSignal
+    ): Promise<LiveChatMessage> => {
+      return this.request<LiveChatMessage>(
+        `/live/v1/rooms/${encodeURIComponent(roomId)}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content }),
+          signal,
+        }
+      );
+    },
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Phase 2: Objekts Binder Adapter (Typed Stub Ready for Plug-in)           */
+  /* ------------------------------------------------------------------------ */
+
+  public readonly objekts = {
+    listOwned: async (
+      filter: ObjektFilter = {},
+      signal?: AbortSignal
+    ): Promise<{ objekts: Objekt[]; nextCursor?: string }> => {
+      const params = new URLSearchParams();
+      if (filter.artist) params.set("artist", filter.artist);
+      if (filter.member) params.set("member", filter.member);
+      if (filter.season) params.set("season", filter.season);
+      if (filter.class) params.set("class", filter.class);
+      if (filter.transferableOnly) params.set("transferable", "true");
+      if (filter.cursor) params.set("cursor", filter.cursor);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+
+      return this.request<{ objekts: Objekt[]; nextCursor?: string }>(
+        `/objekt/v1/ownedBy${qs}`,
+        { signal }
+      );
+    },
+
+    getById: async (tokenId: string, signal?: AbortSignal): Promise<Objekt> => {
+      return this.request<Objekt>(
+        `/objekt/v1/token/${encodeURIComponent(tokenId)}`,
+        { signal }
+      );
+    },
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Phase 3: Gravity Voting Adapter (Typed Stub Ready for Plug-in)           */
+  /* ------------------------------------------------------------------------ */
+
+  public readonly gravity = {
+    listPolls: async (
+      artist?: ArtistSlug,
+      signal?: AbortSignal
+    ): Promise<GravityPoll[]> => {
+      const qs = artist ? `?artist=${encodeURIComponent(artist)}` : "";
+      const data = await this.request<{ polls?: GravityPoll[] } | GravityPoll[]>(
+        `/gravity/v1/polls${qs}`,
+        { signal }
+      );
+      return Array.isArray(data) ? data : (data.polls ?? []);
+    },
+
+    getPoll: async (pollId: string, signal?: AbortSignal): Promise<GravityPoll> => {
+      return this.request<GravityPoll>(
+        `/gravity/v1/polls/${encodeURIComponent(pollId)}`,
+        { signal }
+      );
+    },
+
+    getComoBalance: async (
+      signal?: AbortSignal
+    ): Promise<{ balanceByArtist: Record<string, number> }> => {
+      return this.request<{ balanceByArtist: Record<string, number> }>(
+        "/como/v1/balance",
+        { signal }
+      );
+    },
+  };
+
+  /* ------------------------------------------------------------------------ */
+  /* Future Modules: Grid & Activity Feed Adapters                            */
+  /* ------------------------------------------------------------------------ */
+
+  public readonly grid = {
+    listEditions: async (
+      artist?: ArtistSlug,
+      signal?: AbortSignal
+    ): Promise<GridEdition[]> => {
+      const qs = artist ? `?artist=${encodeURIComponent(artist)}` : "";
+      return this.request<GridEdition[]>(`/grid/v1/editions${qs}`, { signal });
+    },
+  };
+
+  public readonly activity = {
+    listFeed: async (
+      cursor?: string,
+      signal?: AbortSignal
+    ): Promise<{ events: ActivityEvent[]; nextCursor?: string }> => {
+      const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      return this.request<{ events: ActivityEvent[]; nextCursor?: string }>(
+        `/activity/v1/feed${qs}`,
+        { signal }
+      );
+    },
+  };
+}
+
+export function createCosmoClient(
+  config: Partial<CosmoAuthConfig> = {}
+): CosmoClient {
+  return new CosmoClient(config);
+}
